@@ -747,6 +747,7 @@ function selectEvent(idx){
     }
   } else {
     clip.style.display = 'none'; clip.removeAttribute('src'); delete clip.dataset.idx;
+    empty.textContent = '这条事件没有对应画面（远端旧版本，或该段早于桥接器重启）';
     empty.style.display = 'flex';
   }
   if (e.text){
@@ -870,7 +871,8 @@ async function setSource(v){
   detach(); events = []; renderedMax = -1; itemEls.clear(); selectedIdx = null; chartMax = -1;
   $('timeline').innerHTML = '<div class="empty">正在接流…</div>';
   $('rvClip').style.display = 'none'; $('rvClip').removeAttribute('src');
-  $('rvEmpty').style.display = 'flex'; $('rvText').textContent = '暂无解说'; $('rvText').classList.add('empty');
+  $('rvEmpty').style.display = 'flex'; $('rvEmpty').textContent = '选择右侧时间轴里的一条事件，这里播放它对应的那段画面';
+  $('rvText').textContent = '暂无解说'; $('rvText').classList.add('empty');
   $('rvMeta').textContent = ''; renderStats(); renderChart();
   toast(v === 'screen' ? '开始屏幕分享' : '正在接流');
 }
