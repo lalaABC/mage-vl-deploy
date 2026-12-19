@@ -55,7 +55,7 @@ STATE = {
     'mirror': {'starting': False, 'alive': False, 'ready': False, 'stale_sec': None},
     'seg': {'alive': False},
     'push': {'pushed': 0, 'failed': 0, 'error': ''},
-    'colab': {'ok': False, 'error': ''},
+    'colab': {'ok': False, 'error': '', 'version': ''},
     'errors': {'mirror': '', 'seg': ''},
     'processed': 0,
     'events': [],
@@ -430,7 +430,7 @@ def events_worker(args):
             if fresh is None:
                 raise ValueError('响应里没有 events')
             with LOCK:
-                STATE['colab'] = {'ok': True, 'error': ''}
+                STATE['colab'] = {'ok': True, 'error': '', 'version': d.get('version', '')}
                 STATE['processed'] = d.get('processed', STATE['processed'])
                 for e in fresh:
                     if not STATE['events'] or e['idx'] > STATE['events'][-1]['idx']:
@@ -440,7 +440,7 @@ def events_worker(args):
                 del STATE['events'][:-300]
         except Exception as exc:
             with LOCK:
-                STATE['colab'] = {'ok': False, 'error': str(exc)[:160]}
+                STATE['colab'] = {'ok': False, 'error': str(exc)[:160], 'version': ''}
         time.sleep(2)
 
 
@@ -620,7 +620,7 @@ function addEvent(e){
   $('feed').prepend(div);
 }
 function render(s){
-  $('pColab').textContent = s.colab.ok ? '已连接' : (s.remote ? '未连接' : '未设置');
+  $('pColab').textContent = s.colab.ok ? ('已连接' + (s.colab.version ? ' v' + s.colab.version : '')) : (s.remote ? '未连接' : '未设置');
   if (document.activeElement !== $('remote')) $('remote').value = s.remote;
   $('pColab').style.color = s.colab.ok ? 'var(--ok)' : 'var(--bad)';
   $('pPush').textContent = s.push.failed ? s.push.pushed + ' · 失败 ' + s.push.failed : s.push.pushed;

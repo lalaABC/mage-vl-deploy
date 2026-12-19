@@ -19,6 +19,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoProcessor
 import inference_streaming as IS
 
+SERVICE_VERSION = '1.2.0'          # 服务版本号：/health 返回，升级单元据此判断是否最新
 MODEL_DIR = '/content/Mage-VL'
 SEG_DIR = '/content/live_segments'
 CLIP_DIR = Path('/content/live_clips')
@@ -298,7 +299,7 @@ def home():
 @app.get('/config')
 def get_config():
     with LOCK:
-        return {'config': dict(CONFIG), 'ver': _CFG_VER}
+        return {'config': dict(CONFIG), 'ver': _CFG_VER, 'service_version': SERVICE_VERSION}
 
 @app.post('/config')
 async def set_config(request: Request):
@@ -328,13 +329,15 @@ def service_log(lines: int = 80):
 @app.get('/health')
 def health():
     with LOCK:
-        return {'status': 'ok', 'events': len(EVENTS), 'processed': STATS['segments_processed'],
-                'received': STATS['received'], 'last_error': LAST_ERROR['text']}
+        return {'status': 'ok', 'version': SERVICE_VERSION, 'events': len(EVENTS),
+                'processed': STATS['segments_processed'], 'received': STATS['received'],
+                'last_error': LAST_ERROR['text']}
 
 @app.get('/events')
 def events(after: int = 0):
     with LOCK:
-        return {'events': EVENTS[after:], 'processed': STATS['segments_processed']}
+        return {'events': EVENTS[after:], 'processed': STATS['segments_processed'],
+                'version': SERVICE_VERSION}
 
 @app.post('/upload_segment')
 async def upload_segment(file: UploadFile):
