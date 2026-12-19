@@ -46,6 +46,7 @@ DEFAULT_CONFIG = {
 
 STATE = {
     'source': None,
+    'remote': '',                  # 远端服务地址（Colab 虚拟机重启后隧道地址会变，页面上可直接改）
     'segment_sec': 8,
     'quality': 'lite',              # 分析画质：lite 省流 / orig 原画
     'stream_id': 0,                 # 播放镜像每（重新）启动一次 +1，页面据此重新挂载播放器
@@ -508,6 +509,11 @@ background:#1b2438;border:1px solid var(--line);padding:10px 18px;border-radius:
    <button onclick="setSource('screen')">屏幕分享</button>
    <span class="chip" id="srcChip">未接流</span>
   </div>
+  <div class="row" style="margin-top:10px">
+   <label>远端地址</label>
+   <input type="text" id="remote" placeholder="Colab 笔记本第 6 格打印的地址">
+   <button onclick="setRemote()">连接</button>
+  </div>
  </section>
  <div class="grid">
   <div>
@@ -593,7 +599,8 @@ function addEvent(e){
   $('feed').prepend(div);
 }
 function render(s){
-  $('pColab').textContent = s.colab.ok ? '已连接' : '未连接';
+  $('pColab').textContent = s.colab.ok ? '已连接' : (s.remote ? '未连接' : '未设置');
+  if (document.activeElement !== $('remote')) $('remote').value = s.remote;
   $('pColab').style.color = s.colab.ok ? 'var(--ok)' : 'var(--bad)';
   $('pPush').textContent = s.push.failed ? s.push.pushed + ' · 失败 ' + s.push.failed : s.push.pushed;
   const src = $('srcChip');
@@ -658,6 +665,14 @@ async function loadCfg(){
 }
 $('cfgTh').addEventListener('input', e => { $('cfgThV').textContent = Number(e.target.value).toFixed(2); });
 $('url').addEventListener('keydown', e => { if (e.key === 'Enter') setSource($('url').value); });
+async function setRemote(){
+  let v = $('remote').value.trim();
+  while (v.endsWith('/')) v = v.slice(0, -1);
+  const r = await fetch('/set_remote', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({remote: v})});
+  toast(r.ok ? '远端地址已更新' : '地址不对，要以 http:// 或 https:// 开头');
+}
+$('remote').addEventListener('keydown', e => { if (e.key === 'Enter') setRemote(); });
 async function saveCfg(){
   const body = {segment_sec: Number($('cfgSeg').value), analysis_quality: $('cfgQ').value,
     gate_threshold: Number($('cfgTh').value),
@@ -752,6 +767,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 STATE['_ver'] += 1
                 STATE['events'] = []
             self._send(200, '{"ok":true}', 'application/json')
+        elif route == '/set_remote':
+            remote = (body.get('remote') or '').strip().rstrip('/')
+            parsed = urllib.parse.urlparse(remote)
+            if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+                self._send(400, '{"error":"invalid"}', 'application/json')
+            else:
+                with LOCK:
+                    ARGS.colab = remote
+                    STATE['remote'] = remote
+                    STATE['colab'] = {'ok': False, 'error': ''}
+                log(f'远端地址改为: {remote}')
+                self._send(200, '{"ok":true}', 'application/json')
         elif route == '/api/config':
             with LOCK:
                 seg_sec = max(4, min(120, int(body.get('segment_sec') or STATE['segment_sec'])))
@@ -785,6 +812,7 @@ def main():
     args.colab = args.colab.rstrip('/')
     global ARGS
     ARGS = args
+    STATE['remote'] = args.colab
 
     os.makedirs(LOG_DIR, exist_ok=True)
     kill_stray_ffmpeg()
