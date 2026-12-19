@@ -72,6 +72,21 @@ def log(*a):
     print(f'[{time.strftime("%H:%M:%S")}]', *a, flush=True)
 
 
+def explain_remote(status, body):
+    """远端返回了非预期内容时，翻译成一句能照着做的话。"""
+    if '<!doctype html' in body[:300].lower() or status in ('502', '530'):
+        return '隧道不通，Colab 虚拟机已回收或隧道已断——请填笔记本第 6 格打印的新地址'
+    if status == '401':
+        return '远端要求访问令牌'
+    try:
+        detail = json.loads(body).get('detail')
+        if detail:
+            return str(detail)[:120]
+    except ValueError:
+        pass
+    return (f'HTTP {status} ' + body[:80]).strip() if status else '远端没有响应'
+
+
 def colab_url(path, **params):
     """远端服务地址：自动带上 key，和 path 里已有的查询参数正确拼接。"""
     if ARGS.key:
@@ -375,16 +390,19 @@ def push_worker(args):
                         STATE['_push_tries'][f] = STATE['_push_tries'].get(f, 0) + 1
                     r = subprocess.run(
                         ['curl', '-s', '-m', '90', '--http1.1', '--connect-timeout', '15', '-X', 'POST',
-                         colab_url('/upload_segment'), '-F', f'file=@{f}'],
+                         '-w', '\n%{http_code}', colab_url('/upload_segment'), '-F', f'file=@{f}'],
                         capture_output=True, text=True)
-                    ok = '"ok":true' in r.stdout
+                    body, _, status = r.stdout.strip().rpartition('\n')
+                    status = status.strip()
+                    ok = status == '200' and '"ok":true' in body
+                    why = (explain_remote(status, body) if r.returncode == 0
+                           else f'连不上（curl 退出码 {r.returncode}）')
                     with LOCK:
                         if ok:
                             STATE['_pushed'].add(f)
                             STATE['push'].update(pushed=len(STATE['_pushed']), error='')
                         else:
-                            STATE['push']['error'] = ((r.stdout or r.stderr).strip()[:200]
-                                                      or f'curl 退出码 {r.returncode}')
+                            STATE['push']['error'] = why
                             if STATE['_push_tries'].get(f, 0) >= 2:
                                 STATE['push']['failed'] += 1
                     log(('已推送: ' if ok else '推送失败: ') +
@@ -400,15 +418,17 @@ def events_worker(args):
         try:
             r = subprocess.run(
                 ['curl', '-s', '-m', '15', '--http1.1', '--connect-timeout', '10',
-                         colab_url('/events', after=STATE['_last_idx'])],
+                         '-w', '\n%{http_code}', colab_url('/events', after=STATE['_last_idx'])],
                 capture_output=True, text=True)
-            try:
-                d = json.loads(r.stdout)
-            except ValueError:
-                d = {}
+            body, _, status = r.stdout.strip().rpartition('\n')
+            if r.returncode != 0:
+                raise ValueError(f'连不上（curl 退出码 {r.returncode}）')
+            if status.strip() != '200' or not body.lstrip().startswith('{'):
+                raise ValueError(explain_remote(status.strip(), body))
+            d = json.loads(body)
             fresh = d.get('events')
             if fresh is None:
-                raise ValueError((r.stdout or r.stderr).strip()[:120] or f'curl 退出码 {r.returncode}')
+                raise ValueError('响应里没有 events')
             with LOCK:
                 STATE['colab'] = {'ok': True, 'error': ''}
                 STATE['processed'] = d.get('processed', STATE['processed'])
@@ -420,7 +440,7 @@ def events_worker(args):
                 del STATE['events'][:-300]
         except Exception as exc:
             with LOCK:
-                STATE['colab'] = {'ok': False, 'error': str(exc)[:120]}
+                STATE['colab'] = {'ok': False, 'error': str(exc)[:160]}
         time.sleep(2)
 
 
@@ -514,6 +534,7 @@ background:#1b2438;border:1px solid var(--line);padding:10px 18px;border-radius:
    <input type="text" id="remote" placeholder="Colab 笔记本第 6 格打印的地址">
    <button onclick="setRemote()">连接</button>
   </div>
+  <div class="errline" id="remoteError"></div>
  </section>
  <div class="grid">
   <div>
@@ -525,7 +546,7 @@ background:#1b2438;border:1px solid var(--line);padding:10px 18px;border-radius:
    </section>
    <section class="card">
     <h2><span>远端解说时间线</span><span class="chip" id="segChip">未运行</span></h2>
-    <div class="errline" id="remoteError"></div>
+    <div class="errline" id="segError"></div>
     <div id="feed"><div class="empty">接流后，门控触发的解说会出现在这里</div></div>
    </section>
   </div>
@@ -625,10 +646,13 @@ function render(s){
   const mode = $('modeChip');
   mode.textContent = s.mode;
   mode.style.display = s.mode && s.mode !== '直接转封装' ? '' : 'none';
-  const remote = [!s.colab.ok && '远端未连接：' + s.colab.error,
-    s.errors.seg && '切段失败：' + s.errors.seg, s.push.error && '推送失败：' + s.push.error]
-    .filter(Boolean).join('；');
-  $('remoteError').textContent = remote; $('remoteError').style.display = remote ? '' : 'none';
+  const lost = !s.colab.ok && s.colab.error;
+  $('remoteError').textContent = lost ? '远端连不上：' + s.colab.error : '';
+  $('remoteError').style.display = lost ? '' : 'none';
+  $('remote').style.borderColor = lost ? 'var(--bad)' : '';
+  const pipe = [s.errors.seg && '切段失败：' + s.errors.seg,
+    s.colab.ok && s.push.error && '推送失败：' + s.push.error].filter(Boolean).join('；');
+  $('segError').textContent = pipe; $('segError').style.display = pipe ? '' : 'none';
 }
 async function poll(){
   try {
