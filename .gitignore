@@ -1,0 +1,4 @@
+bridge/hls_live/
+bridge/segments/
+bridge/logs/
+__pycache__/
