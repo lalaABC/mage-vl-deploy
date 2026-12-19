@@ -2,3 +2,5 @@ bridge/hls_live/
 bridge/segments/
 bridge/logs/
 __pycache__/
+bridge/thumbs/
+bridge/mapping.json

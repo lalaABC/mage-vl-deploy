@@ -19,7 +19,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoProcessor
 import inference_streaming as IS
 
-SERVICE_VERSION = '1.2.0'          # 服务版本号：/health 返回，升级单元据此判断是否最新
+SERVICE_VERSION = '1.3.0'          # 服务版本号：/health 返回，升级单元据此判断是否最新
 MODEL_DIR = '/content/Mage-VL'
 SEG_DIR = '/content/live_segments'
 CLIP_DIR = Path('/content/live_clips')
@@ -52,9 +52,10 @@ print('[service] 模型就绪', flush=True)
 EVENTS = []
 LOCK = threading.Lock()
 STATS = {'segments_processed': 0, 'received': 0}
+RECEIVED_AT = {}                   # 段文件路径 -> 送达时刻（事件里带上，页面据此对齐时间轴）
 LAST_ERROR = {'text': ''}          # 最近一次处理失败的原因（/health 暴露，方便从隧道直接看）
 
-def process_segment(path, idx):
+def process_segment(path, idx, received_at=None):
     """一个切段窗口：码流门控打分，过阈值才 System2 生成。"""
     t0, t1 = idx * CONFIG['segment_sec'], (idx + 1) * CONFIG['segment_sec']
     if CONFIG.get('user_prompt'):
@@ -73,6 +74,7 @@ def process_segment(path, idx):
         logits = model.streammind_gate_forward_segments([visual])[0]
     p = torch.softmax(logits[-1].float(), dim=-1)[1].item()
     ev = {'idx': len(EVENTS), 't0': round(t0, 1), 't1': round(t1, 1),
+          'seg': os.path.basename(path), 'at': round(received_at if received_at else time.time(), 3),
           'p': round(p, 3), 'gate': 'response' if p >= CONFIG['gate_threshold'] else 'silence', 'text': None}
     if p >= CONFIG['gate_threshold']:
         try:
@@ -346,6 +348,7 @@ async def upload_segment(file: UploadFile):
     with LOCK:
         STATS['received'] += 1
         path = f'{SEG_DIR}/push_{STATS["received"]:06d}.mp4'
+    RECEIVED_AT[path] = time.time()
     tmp = path + '.part'
     with open(tmp, 'wb') as f:
         f.write(data)
@@ -377,7 +380,7 @@ def push_watcher():
                 f = waiting[0]
                 processed.add(os.path.basename(f))
                 try:
-                    ev = process_segment(f, done[0])
+                    ev = process_segment(f, done[0], RECEIVED_AT.pop(f, None))
                     if ev is None:
                         LAST_ERROR['text'] = f'{os.path.basename(f)} 段不可用（build_segment_inputs 返回 None，详见 /log）'
                         print(f'[push] {os.path.basename(f)} 段不可用，跳过', flush=True)
