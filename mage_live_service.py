@@ -51,6 +51,7 @@ print('[service] 模型就绪', flush=True)
 EVENTS = []
 LOCK = threading.Lock()
 STATS = {'segments_processed': 0, 'received': 0}
+LAST_ERROR = {'text': ''}          # 最近一次处理失败的原因（/health 暴露，方便从隧道直接看）
 
 def process_segment(path, idx):
     """一个切段窗口：码流门控打分，过阈值才 System2 生成。"""
@@ -312,11 +313,23 @@ async def set_config(request: Request):
         _CFG_VER += 1
     return {'ok': True, 'config': dict(CONFIG), 'ver': _CFG_VER}
 
+@app.get('/log')
+def service_log(lines: int = 80):
+    """服务日志尾部（笔记本把输出写到 /content/live_service.log）。"""
+    n = max(1, min(int(lines), 500))
+    try:
+        with open('/content/live_service.log', 'r', errors='replace') as f:
+            tail = f.read().splitlines()[-n:]
+    except Exception as exc:
+        tail = [f'读取日志失败: {exc}']
+    return {'lines': tail, 'last_error': LAST_ERROR['text']}
+
+
 @app.get('/health')
 def health():
     with LOCK:
         return {'status': 'ok', 'events': len(EVENTS), 'processed': STATS['segments_processed'],
-                'received': STATS['received']}
+                'received': STATS['received'], 'last_error': LAST_ERROR['text']}
 
 @app.get('/events')
 def events(after: int = 0):
@@ -361,10 +374,17 @@ def push_watcher():
                 f = waiting[0]
                 processed.add(os.path.basename(f))
                 try:
-                    if process_segment(f, done[0]) is None:
+                    ev = process_segment(f, done[0])
+                    if ev is None:
+                        LAST_ERROR['text'] = f'{os.path.basename(f)} 段不可用（build_segment_inputs 返回 None，详见 /log）'
                         print(f'[push] {os.path.basename(f)} 段不可用，跳过', flush=True)
+                    else:
+                        LAST_ERROR['text'] = ''
                 except Exception as exc:
+                    import traceback
+                    LAST_ERROR['text'] = f'{os.path.basename(f)} 处理出错: {exc!r}'
                     print(f'[push] {os.path.basename(f)} 处理出错: {exc!r}', flush=True)
+                    print(traceback.format_exc()[-1200:], flush=True)
                 done[0] += 1
             for name in sorted(processed)[:-6]:      # 只留最近 6 段供回放
                 try:
