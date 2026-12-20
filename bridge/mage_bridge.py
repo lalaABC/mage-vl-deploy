@@ -65,7 +65,7 @@ STATE = {
     '_ver': 0,                      # 每次点「接流」+1（重复提交同一地址也重连）
     '_pushed': set(),
     '_push_tries': {},
-    '_last_idx': 0,
+    '_last_idx': None,              # None = 首次轮询对齐远端当前进度，不导入历史
 }
 LOCK = threading.RLock()
 ARGS = None                        # main() 里赋值：命令行参数
@@ -394,12 +394,39 @@ def source_worker(args):
         time.sleep(1)
 
 
+KEEP_SEGMENTS = 200                 # 本地只留最近这么多段，供解说回看
+
+
+def prune_old_segments():
+    """删掉太旧的切段与缩略图，并清掉指向已删文件的映射。"""
+    try:
+        segs = sorted(glob.glob(os.path.join(SEG_DIR, 'seg_*.mp4')))
+        old = segs[:-KEEP_SEGMENTS] if len(segs) > KEEP_SEGMENTS else []
+        removed = set()
+        for f in old:
+            try:
+                os.remove(f)
+            except OSError:
+                continue
+            removed.add(os.path.basename(f))
+            try:
+                os.remove(os.path.join(THUMB_DIR, os.path.splitext(os.path.basename(f))[0] + '.jpg'))
+            except OSError:
+                pass
+        if removed:
+            for k in [k for k, v in STATE['_mapping'].items() if v.get('local') in removed]:
+                STATE['_mapping'].pop(k, None)
+            save_mapping()
+    except Exception as exc:
+        log('清理旧段失败:', exc)
+
+
 def push_worker(args):
     """把写完的切段推给远端；最后一段要等下一段出现才算写完。"""
     while True:
         try:
             with LOCK:
-                active = bool(STATE['source'])
+                active = bool(STATE['source']) and STATE['colab'].get('ok', False)
             if active:
                 files = sorted(glob.glob(os.path.join(SEG_DIR, 'seg_*.mp4')))
                 settled = files if not SEG.alive() else files[:-1]
@@ -440,6 +467,7 @@ def push_worker(args):
                                 STATE['push']['failed'] += 1
                     log(('已推送: ' if ok else '推送失败: ') +
                         (os.path.basename(f) if ok else STATE['push']['error']))
+            prune_old_segments()
         except Exception as exc:
             log('push_worker 异常:', repr(exc))
         time.sleep(2)
@@ -451,7 +479,7 @@ def events_worker(args):
         try:
             r = subprocess.run(
                 ['curl', '-s', '-m', '15', '--http1.1', '--connect-timeout', '10',
-                         '-w', '\n%{http_code}', colab_url('/events', after=STATE['_last_idx'])],
+                         '-w', '\n%{http_code}', colab_url('/events', after=STATE['_last_idx'] or 0)],
                 capture_output=True, text=True)
             body, _, status = r.stdout.strip().rpartition('\n')
             if r.returncode != 0:
@@ -463,8 +491,19 @@ def events_worker(args):
             if fresh is None:
                 raise ValueError('响应里没有 events')
             with LOCK:
+                processed = d.get('processed', 0)
+                if STATE['_last_idx'] is None:
+                    STATE['_last_idx'] = processed          # 首次对齐：只从这之后开始收事件
+                    STATE['processed'] = processed
+                    STATE['colab'] = {'ok': True, 'error': '', 'version': d.get('version', '')}
+                    time.sleep(2)
+                    continue
+                if processed < STATE['_last_idx']:          # 远端服务重启，编号从 0 重新开始
+                    STATE['events'] = []
+                    STATE['_last_idx'] = 0
+                    log(f'远端事件编号归零（processed={processed}），重新从 0 接收')
                 STATE['colab'] = {'ok': True, 'error': '', 'version': d.get('version', '')}
-                STATE['processed'] = d.get('processed', STATE['processed'])
+                STATE['processed'] = processed
                 for e in fresh:
                     if not STATE['events'] or e['idx'] > STATE['events'][-1]['idx']:
                         STATE['events'].append(e)
@@ -481,173 +520,213 @@ def events_worker(args):
 VIEWER = '''<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Mage-VL 流式解说</title>
 <style>
-:root{--bg:#0b0d14;--panel:#12151f;--panel2:#171a26;--line:#232838;--ink:#e8e6f0;--dim:#9aa0b5;
---cyan:#7cc4ff;--violet:#b58cff;--ok:#5eead4;--warn:#fbbf24;--bad:#ff8095;--r:14px}
+:root{--bg:#0a0a0c;--panel:#111113;--panel2:#16161a;--line:#232329;--line2:#34302a;--ink:#f1ede4;--dim:#8d887e;
+--gold:#c8a25a;--gold2:#e6cf9f;--bad:#e07a7a;--r:12px}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:radial-gradient(900px 500px at 80% -10%,#161a2b 0%,var(--bg) 60%);color:var(--ink);
-font:14px/1.6 -apple-system,"PingFang SC","Segoe UI",sans-serif;min-height:100vh}
-header{position:sticky;top:0;z-index:9;display:flex;align-items:center;justify-content:space-between;gap:16px;
-padding:11px 28px;background:rgba(11,13,20,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,"PingFang SC","Segoe UI",sans-serif}
+.serif{font-family:"Georgia","Times New Roman",ui-serif,serif;font-variant-numeric:tabular-nums}
+header{height:58px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 28px;
+border-bottom:1px solid var(--line);background:var(--bg);position:sticky;top:0;z-index:20}
 .brand{display:flex;gap:11px;align-items:center}
-.brand h1{font-size:16px;font-weight:700;line-height:1.2}
-.brand small{font-size:11px;color:var(--dim)}
-.mark{width:30px;height:30px;border-radius:9px;border:1px solid #2b3550;display:grid;place-items:center;flex:none}
-.pills{display:flex;gap:8px;flex-wrap:wrap}
-.pill{padding:4px 11px;border-radius:999px;background:var(--panel);border:1px solid var(--line);font-size:12px;color:var(--dim);white-space:nowrap}
-.pill b{color:var(--ink)}
-.wrap{max-width:1240px;margin:0 auto;padding:18px 24px 60px}
-.grid{display:grid;grid-template-columns:1.35fr 1fr;gap:16px;align-items:start}
-@media(max-width:940px){.grid{grid-template-columns:1fr}.wrap{padding:14px}}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px;margin-bottom:14px}
-.card h2{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;font-weight:600;
-color:var(--dim);letter-spacing:.06em;margin-bottom:10px}
+.brand h1{font-size:15px;font-weight:600;letter-spacing:.02em}
+.brand .sub{font-size:11px;color:var(--dim);letter-spacing:.08em}
+.mark{width:28px;height:28px;border-radius:7px;border:1px solid var(--gold);display:grid;place-items:center;flex:none}
+nav.tabs{display:flex;gap:26px;height:100%}
+nav.tabs button{background:none;border:none;color:var(--dim);font-size:13px;letter-spacing:.06em;height:100%;
+padding:0 2px;cursor:pointer;position:relative;font-family:inherit}
+nav.tabs button:hover{color:var(--ink)}
+nav.tabs button.active{color:var(--ink)}
+nav.tabs button.active::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--gold)}
+.hpills{display:flex;gap:8px;align-items:center}
+.hpill{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dim);padding:3px 10px;
+border:1px solid var(--line);border-radius:999px;white-space:nowrap}
+.hpill b{color:var(--ink);font-weight:500}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--gold);display:inline-block}
+.dot.off{background:#4a463f}.dot.err{background:var(--bad)}
+.wrap{max-width:1280px;margin:0 auto;padding:22px 28px 60px}
+.tabpane{display:none}.tabpane.active{display:block}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:16px 18px;margin-bottom:16px}
+.card h2{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;font-weight:500;
+color:var(--dim);letter-spacing:.1em;margin-bottom:12px}
 .card h2 .row{flex-wrap:nowrap;gap:6px}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-input[type=text],input[type=number],textarea{background:#0e1119;border:1px solid var(--line);color:var(--ink);
-padding:8px 12px;border-radius:9px;font-size:13px;outline:0;transition:border-color .2s;font-family:inherit}
+input[type=text],input[type=number],textarea{background:#0c0c0e;border:1px solid var(--line);color:var(--ink);
+padding:8px 12px;border-radius:8px;font-size:13px;outline:0;font-family:inherit;transition:border-color .15s}
 input[type=text]{flex:1;min-width:200px}
-input[type=text]:focus,textarea:focus{border-color:var(--cyan)}
-input[type=number]{width:70px;padding:6px 8px}
-input[type=range]{accent-color:var(--cyan);flex:1;min-width:120px}
+input[type=text]:focus,textarea:focus{border-color:var(--gold)}
+input[type=number]{width:72px;padding:6px 8px}
+input[type=range]{accent-color:var(--gold);flex:1;min-width:120px}
 textarea{width:100%;resize:vertical}
-select{background:#0e1119;border:1px solid var(--line);color:var(--ink);padding:6px 9px;border-radius:9px;font-size:13px;font-family:inherit;outline:0}
-button{background:#1b2438;color:var(--ink);border:1px solid var(--line);padding:8px 14px;border-radius:9px;
-font-size:13px;cursor:pointer;transition:.2s;white-space:nowrap}
-button:hover{border-color:var(--cyan);color:var(--cyan)}
-button.primary{background:linear-gradient(135deg,#1c3a5e,#2a2154);border-color:#2b4a75}
-video{width:100%;border-radius:11px;background:#0e1119;aspect-ratio:16/9;display:block}
-.chip{font-size:12px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
-.chip.on{color:var(--ok);border-color:#1e4d47;background:#0d1f1c}
-.chip.warn{color:var(--warn);border-color:#5a4a1c;background:#1f1a0c}
-.chip.err{color:var(--bad);border-color:#5a2530;background:#1f0d11}
-.errline{display:none;margin-top:8px;font-size:12px;color:var(--bad);word-break:break-all}
+select{background:#0c0c0e;border:1px solid var(--line);color:var(--ink);padding:6px 9px;border-radius:8px;font-size:13px;font-family:inherit;outline:0}
+button{background:#1a1a1e;color:var(--ink);border:1px solid var(--line);padding:8px 14px;border-radius:8px;
+font-size:13px;cursor:pointer;transition:border-color .15s,color .15s;white-space:nowrap;font-family:inherit}
+button:hover{border-color:var(--gold);color:var(--gold2)}
+button.primary{background:var(--gold);border-color:var(--gold);color:#15120c;font-weight:600}
+button.primary:hover{background:var(--gold2);border-color:var(--gold2);color:#15120c}
+video{width:100%;border-radius:10px;background:#000;aspect-ratio:16/9;display:block}
+.chip{font-size:11px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.chip.on{color:var(--gold2);border-color:var(--line2)}
+.chip.warn{color:#d9b36a;border-color:#4a3d24}
+.chip.err{color:var(--bad);border-color:#4a2626}
 label{font-size:12px;color:var(--dim)}
 .empty{color:var(--dim);font-size:13px}
-#toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(18px);opacity:0;pointer-events:none;
-background:#1b2438;border:1px solid var(--line);padding:9px 17px;border-radius:10px;transition:.3s;font-size:13px;z-index:9}
+.errline{display:none;margin-top:8px;font-size:12px;color:var(--bad);word-break:break-all}
+#toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(16px);opacity:0;pointer-events:none;
+background:#1a1a1e;border:1px solid var(--line2);padding:9px 17px;border-radius:8px;transition:.25s;font-size:13px;z-index:30}
 #toast.show{opacity:1;transform:translateX(-50%)}
-/* 事件分析 */
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px}
-.stat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px 10px}
-.stat .n{font-size:20px;font-weight:700;font-family:ui-monospace,Menlo,monospace;line-height:1.2}
-.stat .n.c1{color:var(--cyan)}.stat .n.c2{color:var(--dim)}.stat .n.c3{color:var(--violet)}
-.stat .l{font-size:11px;color:var(--dim)}
-.chartwrap{position:relative;background:#0e1119;border:1px solid var(--line);border-radius:10px;padding:6px 6px 2px}
-#chart{width:100%;height:118px;display:block;cursor:pointer}
-.chartmeta{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);padding:2px 4px 4px;font-family:ui-monospace,Menlo,monospace}
-.bar-r{fill:url(#gradR);cursor:pointer}.bar-r:hover{fill:#a8dcff}
-.bar-s{fill:#2a3350;cursor:pointer}.bar-s:hover{fill:#3c4a70}
-.bar-sel{stroke:#fff;stroke-width:1.5}
-.thr{stroke:var(--warn);stroke-width:1;stroke-dasharray:4 3}
-.thr-t{fill:var(--warn);font-size:9px;font-family:ui-monospace,Menlo,monospace}
-/* 时间轴 */
-#timeline{display:flex;flex-direction:column;gap:6px;max-height:430px;overflow-y:auto;padding-right:2px}
-.item{display:flex;gap:9px;padding:7px 8px;border-radius:10px;border:1px solid transparent;cursor:pointer;align-items:center;transition:background .15s}
+.banner{display:none;margin-bottom:16px;padding:9px 14px;border:1px solid #4a2626;border-radius:8px;background:#160e0e;
+color:#e0a0a0;font-size:12.5px;cursor:pointer}
+.banner.show{display:block}
+/* 直播页 */
+.live-grid{display:grid;grid-template-columns:1.55fr 1fr;gap:16px;align-items:start}
+@media(max-width:940px){.live-grid{grid-template-columns:1fr}}
+.review-meta{font-size:11.5px;color:var(--dim);font-family:ui-monospace,Menlo,monospace}
+.review-text{font-size:15px;line-height:1.75;min-height:70px;white-space:pre-wrap}
+.review-text.empty{color:var(--dim);font-size:13px}
+.ph{display:flex;align-items:center;justify-content:center;min-height:170px;border:1px dashed var(--line);border-radius:10px;
+color:var(--dim);font-size:12.5px;text-align:center;padding:14px}
+/* 事件分析页 */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+.stat{border:1px solid var(--line);border-radius:10px;padding:10px 14px;background:var(--panel2)}
+.stat .n{font-size:24px;font-weight:500;line-height:1.25}
+.stat .l{font-size:11px;color:var(--dim);letter-spacing:.08em;margin-top:1px}
+.stat.gold .n{color:var(--gold2)}
+.chartwrap{background:#0c0c0e;border:1px solid var(--line);border-radius:10px;padding:8px 8px 2px}
+#chart{width:100%;height:130px;display:block;cursor:pointer}
+.chartmeta{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);padding:4px 4px 4px;font-family:ui-monospace,Menlo,monospace}
+.bar-r{fill:var(--gold);cursor:pointer}.bar-r:hover{fill:var(--gold2)}
+.bar-s{fill:#2a2a31;cursor:pointer}.bar-s:hover{fill:#3a3a44}
+.bar-sel{stroke:#f1ede4;stroke-width:1.4}
+.thr{stroke:#7a6842;stroke-width:1;stroke-dasharray:4 3}
+.thr-t{fill:#9a8558;font-size:9px;font-family:ui-monospace,Menlo,monospace}
+.ev-grid{display:grid;grid-template-columns:1fr 1.15fr;gap:16px;align-items:start}
+@media(max-width:940px){.ev-grid{grid-template-columns:1fr}}
+#timeline{display:flex;flex-direction:column;gap:4px;max-height:560px;overflow-y:auto;padding-right:4px}
+.item{display:flex;gap:10px;padding:7px 8px;border-radius:8px;border:1px solid transparent;cursor:pointer;align-items:center;transition:background .12s}
 .item:hover{background:var(--panel2)}
-.item.active{border-color:var(--cyan);background:#132033}
-.item.silence{opacity:.6}
-.item .thumb{width:84px;height:47px;border-radius:6px;object-fit:cover;background:#0e1119;flex:none;display:block}
+.item.active{border-color:var(--line2);background:var(--panel2)}
+.item.silence{opacity:.55}
+.item .thumb{width:86px;height:48px;border-radius:5px;object-fit:cover;background:#000;flex:none;display:block}
 .item .thumb.none{display:grid;place-items:center;color:var(--dim);font-size:10px;border:1px dashed var(--line)}
 .item .thumb.none::after{content:"无片段"}
 .item .ibody{flex:1;min-width:0}
-.item .imeta{display:flex;gap:7px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--dim);font-family:ui-monospace,Menlo,monospace}
-.item .itext{font-size:12.5px;color:var(--ink);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;margin-top:2px}
+.item .imeta{display:flex;gap:8px;align-items:center;font-size:11px;color:var(--dim);font-family:ui-monospace,Menlo,monospace}
+.item .itext{font-size:12.5px;color:var(--ink);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;margin-top:1px}
 .item.silence .itext{color:var(--dim)}
-.badge{font-size:10px;font-weight:700;padding:1px 7px;border-radius:999px}
-.item.response .badge,.badge.response{color:#06121f;background:var(--cyan)}
-.item.silence .badge,.badge.silence{color:var(--dim);background:#1d2230}
-/* 解说回看 */
-#rvMeta{font-size:12px;color:var(--dim);font-family:ui-monospace,Menlo,monospace}
-.review-body{display:flex;flex-direction:column;gap:10px}
-#rvClip{width:100%}
-#rvEmpty{display:none;align-items:center;justify-content:center;min-height:180px;border:1px dashed var(--line);border-radius:11px;color:var(--dim);font-size:13px;text-align:center;padding:14px}
-#rvText{font-size:15px;line-height:1.65;min-height:44px;background:rgba(0,0,0,.28);border:1px solid var(--line);border-radius:10px;padding:10px 13px}
-#rvText.empty{color:var(--dim);font-size:13px}
-/* 配置 */
-.cfggrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 18px}
-@media(max-width:760px){.cfggrid{grid-template-columns:1fr}}
+.badge{font-size:10px;font-weight:600;padding:1px 7px;border-radius:999px;letter-spacing:.04em}
+.badge.response{color:#15120c;background:var(--gold)}
+.badge.silence{color:var(--dim);border:1px solid var(--line)}
+.follow{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--dim);cursor:pointer;user-select:none;letter-spacing:0}
+/* 设置页 */
+.set-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+@media(max-width:940px){.set-grid{grid-template-columns:1fr}}
+.cfggrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px}
 .cfggrid .field{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.cfggrid .span3{grid-column:1/-1}
-.follow{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--dim);cursor:pointer;user-select:none}
+.cfggrid .span2{grid-column:1/-1}
+.kv{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:5px 0;border-bottom:1px solid var(--line)}
+.kv b{color:var(--ink);font-weight:500;font-family:ui-monospace,Menlo,monospace}
 </style></head><body>
 <header>
  <div class="brand">
-  <div class="mark"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#7cc4ff" stroke-width="2"><rect x="3" y="8" width="18" height="8" rx="4"/><circle cx="9" cy="12" r="1.6" fill="#7cc4ff" stroke="none"/><circle cx="15" cy="12" r="1.6" fill="#b58cff" stroke="none"/></svg></div>
-  <div><h1>Mage-VL 流式解说</h1><small>本机播放 · 远端分析 · 事件回看</small></div>
+  <div class="mark"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#c8a25a" stroke-width="1.8"><rect x="3" y="8" width="18" height="8" rx="4"/><circle cx="9" cy="12" r="1.5" fill="#c8a25a" stroke="none"/><circle cx="15" cy="12" r="1.5" fill="#c8a25a" stroke="none"/></svg></div>
+  <div><h1>Mage-VL 流式解说</h1><div class="sub">本机播放 · 远端分析</div></div>
  </div>
- <div class="pills">
-  <span class="pill">远端 <b id="pColab">—</b></span>
-  <span class="pill">已推送 <b id="pPush">0</b></span>
-  <span class="pill">解说 <b id="pResp">0</b></span>
+ <nav class="tabs">
+  <button class="tab active" data-tab="live" onclick="showTab('live')">直播</button>
+  <button class="tab" data-tab="events" onclick="showTab('events')">事件分析</button>
+  <button class="tab" data-tab="setup" onclick="showTab('setup')">设置</button>
+ </nav>
+ <div class="hpills">
+  <span class="hpill"><i class="dot" id="liveDot"></i><b id="pLive">未接流</b></span>
+  <span class="hpill">远端 <b id="pColab">—</b></span>
  </div>
 </header>
 <div class="wrap">
- <section class="card">
-  <h2><span>流源</span><span class="chip" id="srcChip">未接流</span></h2>
-  <div class="row">
-   <input type="text" id="url" placeholder="直播 / 监控流地址（m3u8 / flv / rtsp）">
-   <button class="primary" onclick="setSource($('url').value)">接流</button>
-   <button onclick="setSource('screen')">屏幕分享</button>
-  </div>
-  <div class="row" style="margin-top:9px">
-   <label>远端地址</label>
-   <input type="text" id="remote" placeholder="Colab 笔记本第 6 格打印的地址">
-   <button onclick="setRemote()">连接</button>
-  </div>
-  <div class="errline" id="remoteError"></div>
- </section>
+ <div class="banner" id="banner" onclick="showTab('setup')"></div>
 
- <div class="grid">
-  <div>
-   <section class="card">
+ <!-- 直播 -->
+ <section class="tabpane active" id="pane-live">
+  <div class="live-grid">
+   <section class="card" style="margin:0">
     <h2><span>直播画面</span><span class="row"><span class="chip" id="modeChip" style="display:none"></span><span class="chip" id="playChip">未接流</span></span></h2>
     <video id="player" controls autoplay muted playsinline></video>
     <div class="errline" id="playerError"></div>
    </section>
-   <section class="card">
-    <h2><span>解说回看</span><span id="rvMeta"></span></h2>
-    <div class="review-body">
-     <video id="rvClip" controls muted playsinline loop style="display:none"></video>
-     <div id="rvEmpty">选择右侧时间轴里的一条事件，这里播放它对应的那段画面</div>
-     <div id="rvText" class="empty">暂无解说</div>
-    </div>
+   <section class="card" style="margin:0">
+    <h2><span>最新解说</span><span class="review-meta" id="liveMeta"></span></h2>
+    <video id="liveClip" controls muted playsinline loop style="display:none"></video>
+    <div class="ph" id="liveEmpty">等待解说事件</div>
+    <div class="review-text empty" id="liveText" style="margin-top:12px">接收流源后，这里显示最近一条解说及其对应画面</div>
    </section>
   </div>
+ </section>
 
-  <div>
-   <section class="card">
-    <h2><span>事件分析</span><span class="chip" id="segChip">未运行</span></h2>
-    <div class="stats">
-     <div class="stat"><div class="n" id="stTotal">0</div><div class="l">已处理段</div></div>
-     <div class="stat"><div class="n c1" id="stResp">0</div><div class="l">解说</div></div>
-     <div class="stat"><div class="n c2" id="stSil">0</div><div class="l">静默</div></div>
-     <div class="stat"><div class="n c3" id="stAvg">–</div><div class="l">平均 p</div></div>
-    </div>
-    <div class="chartwrap">
-     <svg id="chart" viewBox="0 0 600 110" preserveAspectRatio="none">
-      <defs><linearGradient id="gradR" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7cc4ff"/><stop offset="1" stop-color="#b58cff"/></linearGradient></defs>
-     </svg>
-    </div>
-    <div class="chartmeta"><span id="chartHint">最近 60 段的门控概率（点柱可回看该段）</span><span id="chartThr"></span></div>
-    <div class="errline" id="segError"></div>
+ <!-- 事件分析 -->
+ <section class="tabpane" id="pane-events">
+  <div class="stats">
+   <div class="stat"><div class="n serif" id="stTotal">0</div><div class="l">已处理段</div></div>
+   <div class="stat gold"><div class="n serif" id="stResp">0</div><div class="l">解说</div></div>
+   <div class="stat"><div class="n serif" id="stSil">0</div><div class="l">静默</div></div>
+   <div class="stat"><div class="n serif" id="stAvg">–</div><div class="l">平均门控概率</div></div>
+  </div>
+  <section class="card">
+   <h2><span>门控概率</span><span class="row"><span class="chip" id="segChip">未运行</span></span></h2>
+   <div class="chartwrap">
+    <svg id="chart" viewBox="0 0 600 110" preserveAspectRatio="none"></svg>
+   </div>
+   <div class="chartmeta"><span id="chartHint">最近 60 段的门控概率（点击柱形查看该段）</span><span id="chartThr"></span></div>
+   <div class="errline" id="segError"></div>
+  </section>
+  <div class="ev-grid">
+   <section class="card" style="margin:0">
+    <h2><span>事件时间轴</span><span class="row"><select id="evFilter" onchange="applyFilter()" style="padding:3px 8px;font-size:12px"><option value="all">全部</option><option value="response">仅解说</option><option value="silence">仅静默</option></select><label class="follow"><input type="checkbox" id="followChk" checked onchange="setFollow(this.checked)">跟随最新</label></span></h2>
+    <div id="timeline"><div class="empty">暂无事件</div></div>
    </section>
-   <section class="card">
-    <h2><span>解说时间轴</span><label class="follow"><input type="checkbox" id="followChk" checked onchange="setFollow(this.checked)">跟随最新</label></h2>
-    <div id="timeline"><div class="empty">接流后，门控判定的事件会出现在这里</div></div>
+   <section class="card" style="margin:0">
+    <h2><span>事件详情</span><span class="review-meta" id="evMeta"></span></h2>
+    <video id="evClip" controls muted playsinline loop style="display:none"></video>
+    <div class="ph" id="evEmpty">在左侧时间轴选择一条事件</div>
+    <div class="review-text empty" id="evText" style="margin-top:12px">这里显示该事件对应的画面与解说</div>
    </section>
   </div>
- </div>
+ </section>
 
- <section class="card">
-  <h2>模型配置</h2>
-  <div class="cfggrid">
-   <div class="field"><label>段时长(秒)</label><input type="number" id="cfgSeg" min="4" max="120" value="8"></div>
-   <div class="field"><label>分析画质</label><select id="cfgQ"><option value="lite">省流（640 宽）</option><option value="orig">原画</option></select></div>
-   <div class="field"><label>生成 token</label><input type="number" id="cfgTok" min="16" max="512" value="96"></div>
-   <div class="field" style="grid-column:1/-1"><label>门控阈值</label><input type="range" id="cfgTh" min="0.1" max="0.9" step="0.05" value="0.5"><b id="cfgThV" style="font-family:ui-monospace;min-width:32px">0.50</b></div>
-   <div class="field"><label>帧数</label><input type="number" id="cfgFr" min="4" max="64" value="16"></div>
-   <div class="field span3"><label style="white-space:nowrap">解说提示词</label><textarea id="cfgPrompt" rows="2"></textarea></div>
-   <div class="field span3" style="gap:10px"><button class="primary" onclick="saveCfg()">保存配置</button><button onclick="resetCfg()">恢复默认</button></div>
+ <!-- 设置 -->
+ <section class="tabpane" id="pane-setup">
+  <div class="banner" id="remoteError" style="cursor:default"></div>
+  <div class="set-grid">
+   <section class="card" style="margin:0">
+    <h2><span>流源</span><span class="chip" id="srcChip">未接流</span></h2>
+    <div class="row">
+     <input type="text" id="url" placeholder="直播 / 监控流地址（m3u8 / flv / rtsp）">
+    </div>
+    <div class="row" style="margin-top:10px">
+     <button class="primary" onclick="setSource($('url').value)">接流</button>
+     <button onclick="setSource('screen')">屏幕分享</button>
+    </div>
+    <h2 style="margin-top:18px"><span>远端服务</span></h2>
+    <div class="row">
+     <input type="text" id="remote" placeholder="Colab 笔记本第 6 格打印的地址">
+     <button onclick="setRemote()">连接</button>
+    </div>
+    <div class="kv" style="margin-top:10px"><span>远端状态</span><b id="kvColab">—</b></div>
+    <div class="kv"><span>推送</span><b id="kvPush">0</b></div>
+    <div class="kv" style="border-bottom:none"><span>本机模式</span><b id="kvMode">—</b></div>
+   </section>
+   <section class="card" style="margin:0">
+    <h2><span>模型配置</span></h2>
+    <div class="cfggrid">
+     <div class="field"><label>段时长（秒）</label><input type="number" id="cfgSeg" min="4" max="120" value="8"></div>
+     <div class="field"><label>分析画质</label><select id="cfgQ"><option value="lite">省流（640 宽）</option><option value="orig">原画</option></select></div>
+     <div class="field"><label>生成 token</label><input type="number" id="cfgTok" min="16" max="512" value="96"></div>
+     <div class="field"><label>帧数</label><input type="number" id="cfgFr" min="4" max="64" value="16"></div>
+     <div class="field span2"><label style="white-space:nowrap">门控阈值</label><input type="range" id="cfgTh" min="0.1" max="0.9" step="0.05" value="0.5"><b class="serif" id="cfgThV" style="min-width:32px">0.50</b></div>
+     <div class="field span2"><label style="white-space:nowrap">解说提示词</label></div>
+     <div class="field span2"><textarea id="cfgPrompt" rows="3"></textarea></div>
+     <div class="field span2" style="gap:10px"><button class="primary" onclick="saveCfg()">保存配置</button><button onclick="resetCfg()">恢复默认</button></div>
+    </div>
+   </section>
   </div>
  </section>
 </div>
@@ -659,11 +738,16 @@ const DEFAULTS = {segment_sec: 8, analysis_quality: 'lite', gate_threshold: 0.5,
   user_prompt: '请用中文描述这段视频中出现的内容和事件，以及任何值得注意的细节。'};
 let THRESHOLD = 0.5;
 function toast(s){ const t = $('toast'); t.textContent = s; t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 2600); }
+  setTimeout(() => t.classList.remove('show'), 2400); }
+function showTab(name){
+  document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tabpane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + name));
+  try { localStorage.setItem('mageTab', name); } catch (e) {}
+  if (name === 'events') requestAnimationFrame(renderChart);
+}
 function fmtTime(at){
-  if(!at) return '--:--:--';
-  const d = new Date(at * 1000);
-  const p = n => String(n).padStart(2, '0');
+  if(!at) return '--:--';
+  const d = new Date(at * 1000), p = n => String(n).padStart(2, '0');
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
@@ -685,78 +769,96 @@ function attach(streamId){
   video.play().catch(() => {});
 }
 
-// ---- 事件状态
-let events = [];
-let follow = true, selectedIdx = null;
-let renderedMax = -1;
-let itemEls = new Map();
-let chartMax = -1;
-let respCount = 0;
+// ---- 数据
+let events = [], follow = true, selectedIdx = null, renderedMax = -1, itemEls = new Map();
+let lastLiveResp = -1;
 
 function setFollow(v){
   follow = v; $('followChk').checked = v;
   if (v && events.length) selectEvent(events[events.length - 1].idx);
 }
 
+function fillReview(e, video, empty, text, meta, prefix){
+  meta.textContent = e ? (fmtTime(e.at) + ' · 第 ' + (e.idx + 1) + ' 段 · p=' + Number(e.p).toFixed(3)) : '';
+  if (!e){
+    video.style.display = 'none'; video.removeAttribute('src'); delete video.dataset.idx;
+    empty.style.display = 'flex'; text.textContent = ''; text.classList.add('empty'); return;
+  }
+  if (e.clip){
+    if (video.dataset.idx !== String(e.idx)){
+      video.dataset.idx = String(e.idx);
+      video.src = '/clips/' + e.clip + '?t=' + (e.at || e.idx);
+      if (e.thumb) video.poster = '/thumbs/' + e.thumb; else video.removeAttribute('poster');
+      video.play().catch(() => {});
+    }
+    video.style.display = 'block'; empty.style.display = 'none';
+  } else {
+    video.style.display = 'none'; video.removeAttribute('src'); delete video.dataset.idx;
+    empty.textContent = '这条事件没有对应画面（远端旧版本，或该段早于桥接器重启）';
+    empty.style.display = 'flex';
+  }
+  if (e.text){ text.textContent = e.text; text.classList.remove('empty'); }
+  else { text.textContent = '常规内容，门控未触发解说（p=' + Number(e.p).toFixed(2) + ' < ' + THRESHOLD + '）'; text.classList.add('empty'); }
+}
+
+$('evClip').onerror = () => {
+  $('evClip').style.display = 'none';
+  $('evEmpty').textContent = '该段片段文件不存在（可能已被清理）';
+  $('evEmpty').style.display = 'flex';
+};
+$('liveClip').onerror = () => {
+  $('liveClip').style.display = 'none';
+  $('liveEmpty').textContent = '该段片段文件不存在（可能已被清理）';
+  $('liveEmpty').style.display = 'flex';
+};
+
 function makeItem(e){
   const div = document.createElement('div');
   div.className = 'item ' + e.gate + (selectedIdx === e.idx ? ' active' : '');
-  div.dataset.idx = e.idx;
+  div.dataset.idx = e.idx; div.dataset.gate = e.gate;
   const thumb = e.thumb ? '<img class="thumb" loading="lazy" src="/thumbs/' + e.thumb + '">' : '<div class="thumb none"></div>';
   div.innerHTML = thumb +
-    '<div class="ibody"><div class="imeta"><span class="badge">' + (e.gate === 'response' ? '解说' : '静默') + '</span>' +
+    '<div class="ibody"><div class="imeta"><span class="badge ' + e.gate + '">' + (e.gate === 'response' ? '解说' : '静默') + '</span>' +
     '<span>' + fmtTime(e.at) + '</span><span>#' + (e.idx + 1) + '</span>' +
     '<span>p=' + Number(e.p).toFixed(2) + '</span></div>' +
     '<div class="itext"></div></div>';
   div.querySelector('.itext').textContent = e.text || '常规内容，未生成解说';
+  const img = div.querySelector('img.thumb');
+  if (img) img.onerror = () => { const ph = document.createElement('div'); ph.className = 'thumb none'; img.replaceWith(ph); };
   div.onclick = () => { setFollow(false); selectEvent(e.idx); };
   return div;
 }
 
+function applyFilter(){
+  const f = $('evFilter').value;
+  document.querySelectorAll('#timeline .item').forEach(el => {
+    el.style.display = (f === 'all' || el.dataset.gate === f) ? '' : 'none';
+  });
+}
+
 function updateTimeline(){
   const tl = $('timeline');
+  const filt = $('evFilter').value;
   for (const e of events){
     if (e.idx <= renderedMax) continue;
     const ph = tl.querySelector('.empty'); if (ph) ph.remove();
     const el = makeItem(e);
+    if (filt !== 'all' && e.gate !== filt) el.style.display = 'none';
     tl.prepend(el);
     itemEls.set(e.idx, el);
     renderedMax = Math.max(renderedMax, e.idx);
-    if (e.gate === 'response') respCount++;
   }
-  while (tl.children.length > 200) { const last = tl.lastElementChild; tl.removeChild(last); }
+  while (tl.children.length > 200) { const last = tl.lastElementChild; tl.removeChild(last); itemEls.delete(Number(last.dataset.idx)); }
 }
 
 function selectEvent(idx){
   const e = events.find(x => x.idx === idx);
   if (!e) return;
-  if (selectedIdx !== null){
-    const old = itemEls.get(selectedIdx); if (old) old.classList.remove('active');
-  }
+  if (selectedIdx !== null){ const old = itemEls.get(selectedIdx); if (old) old.classList.remove('active'); }
   selectedIdx = idx;
-  const el = itemEls.get(idx); if (el) { el.classList.add('active'); }
-  const clip = $('rvClip'), empty = $('rvEmpty'), txt = $('rvText');
-  $('rvMeta').textContent = fmtTime(e.at) + ' · 第 ' + (e.idx + 1) + ' 段 · p=' + Number(e.p).toFixed(2);
-  if (e.clip){
-    if (clip.dataset.idx !== String(idx)){
-      clip.dataset.idx = String(idx);
-      clip.src = '/clips/' + e.clip + '?t=' + (e.at || e.idx);
-      if (e.thumb) clip.poster = '/thumbs/' + e.thumb;
-      clip.style.display = 'block'; empty.style.display = 'none';
-      clip.play().catch(() => {});
-    }
-  } else {
-    clip.style.display = 'none'; clip.removeAttribute('src'); delete clip.dataset.idx;
-    empty.textContent = '这条事件没有对应画面（远端旧版本，或该段早于桥接器重启）';
-    empty.style.display = 'flex';
-  }
-  if (e.text){
-    txt.textContent = e.text; txt.classList.remove('empty');
-  } else {
-    txt.textContent = '这段是常规内容，门控没有触发解说（p=' + Number(e.p).toFixed(2) + ' < ' + THRESHOLD + '）。';
-    txt.classList.add('empty');
-  }
-  document.querySelectorAll('#chart rect.bar-r, #chart rect.bar-s').forEach(r => {
+  const el = itemEls.get(idx); if (el) el.classList.add('active');
+  fillReview(e, $('evClip'), $('evEmpty'), $('evText'), $('evMeta'));
+  document.querySelectorAll('#chart rect[data-idx]').forEach(r => {
     r.classList.toggle('bar-sel', Number(r.dataset.idx) === idx);
   });
 }
@@ -765,51 +867,47 @@ function renderStats(){
   const total = events.length;
   let resp = 0, sum = 0;
   for (const e of events){ if (e.gate === 'response') resp++; sum += Number(e.p) || 0; }
-  $('stTotal').textContent = total;
-  $('stResp').textContent = resp;
-  $('stSil').textContent = total - resp;
+  $('stTotal').textContent = total; $('stResp').textContent = resp; $('stSil').textContent = total - resp;
   $('stAvg').textContent = total ? (sum / total).toFixed(2) : '–';
-  $('pResp').textContent = resp;
-  respCount = resp;
 }
 
 function renderChart(){
   const svg = $('chart');
-  const list = events.slice(-60);
-  const n = list.length;
-  const W = 600, H = 110, padL = 4, padR = 4, top = 8, base = H - 6;
-  let html = '<line class="thr" x1="0" x2="' + W + '" y1="' + (base - THRESHOLD * (base - top)) + '" y2="' + (base - THRESHOLD * (base - top)) + '"></line>' +
-    '<text class="thr-t" x="' + (W - 62) + '" y="' + Math.max(10, base - THRESHOLD * (base - top) - 3) + '">阈值 ' + Number(THRESHOLD).toFixed(2) + '</text>';
+  const list = events.slice(-60), n = list.length;
+  const W = 600, H = 110, pad = 4, top = 8, base = H - 6;
+  const ty = base - THRESHOLD * (base - top);
+  let html = '<line class="thr" x1="0" x2="' + W + '" y1="' + ty + '" y2="' + ty + '"></line>' +
+    '<text class="thr-t" x="' + (W - 58) + '" y="' + Math.max(10, ty - 3) + '">阈值 ' + Number(THRESHOLD).toFixed(2) + '</text>';
   if (n){
-    const bw = (W - padL - padR) / n;
-    const gap = bw > 6 ? 2 : (bw > 3 ? 1 : 0);
+    const bw = (W - pad * 2) / n, gap = bw > 6 ? 2 : (bw > 3 ? 1 : 0);
     for (let i = 0; i < n; i++){
       const e = list[i];
       const h = Math.max(2, Math.min(1, Number(e.p) || 0) * (base - top));
-      const x = padL + i * bw + gap / 2;
-      const w = Math.max(1, bw - gap);
+      const w = Math.max(1, bw - gap), x = pad + i * bw + gap / 2;
       const cls = (e.gate === 'response' ? 'bar-r' : 'bar-s') + (e.idx === selectedIdx ? ' bar-sel' : '');
       html += '<rect class="' + cls + '" data-idx="' + e.idx + '" x="' + x.toFixed(1) + '" y="' + (base - h).toFixed(1) +
         '" width="' + w.toFixed(1) + '" height="' + h.toFixed(1) + '"><title>#' + (e.idx + 1) + ' ' + fmtTime(e.at) +
         ' p=' + Number(e.p).toFixed(2) + '</title></rect>';
     }
   }
-  svg.innerHTML = svg.querySelector('defs').outerHTML + html;
+  svg.innerHTML = html;
   $('chartThr').textContent = '阈值 ' + Number(THRESHOLD).toFixed(2);
-  $('chartHint').textContent = n ? '最近 ' + n + ' 段的门控概率（点柱可回看该段）' : '最近 60 段的门控概率（点柱可回看该段）';
+  $('chartHint').textContent = n ? '最近 ' + n + ' 段的门控概率（点击柱形查看该段）' : '最近 60 段的门控概率（点击柱形查看该段）';
 }
-$('chart').addEventListener('click', (ev) => {
+$('chart').addEventListener('click', ev => {
   const t = ev.target.closest('rect[data-idx]');
   if (!t) return;
-  setFollow(false);
-  selectEvent(Number(t.dataset.idx));
+  setFollow(false); selectEvent(Number(t.dataset.idx));
 });
 
 function renderStatus(s){
-  $('pColab').textContent = s.colab.ok ? ('已连接' + (s.colab.version ? ' v' + s.colab.version : '')) : (s.remote ? '未连接' : '未设置');
+  const online = s.colab.ok;
+  $('pColab').textContent = online ? ('v' + (s.colab.version || '?')) : (s.remote ? '未连接' : '未设置');
+  $('pColab').style.color = online ? 'var(--gold2)' : 'var(--bad)';
+  $('kvColab').textContent = online ? ('已连接' + (s.colab.version ? ' · v' + s.colab.version : '')) : '未连接';
+  $('kvPush').textContent = '成功 ' + s.push.pushed + (s.push.failed ? ' · 失败 ' + s.push.failed : '');
+  $('kvMode').textContent = s.mode || '—';
   if (document.activeElement !== $('remote')) $('remote').value = s.remote;
-  $('pColab').style.color = s.colab.ok ? 'var(--ok)' : 'var(--bad)';
-  $('pPush').textContent = s.push.failed ? s.push.pushed + ' · 失败 ' + s.push.failed : s.push.pushed;
   const src = $('srcChip');
   src.className = 'chip' + (s.source ? ' on' : '');
   src.textContent = s.source ? (s.source === 'screen' ? '屏幕分享' : '已接流') : '未接流';
@@ -817,24 +915,28 @@ function renderStatus(s){
   seg.className = 'chip' + (s.seg.alive ? ' on' : (s.errors.seg ? ' err' : ''));
   seg.textContent = s.seg.alive ? '切段中' : (s.errors.seg ? '切段失败' : '未运行');
   const chip = $('playChip'), note = $('playerError');
-  let cls = 'chip', text = '未接流', msg = '';
+  let cls = 'chip', text = '未接流', msg = '', dotCls = 'dot';
   if (s.source){
-    if (s.errors.mirror){ cls += ' err'; text = '拉流失败'; msg = s.errors.mirror; }
+    if (s.errors.mirror){ cls += ' err'; text = '拉流失败'; msg = s.errors.mirror; dotCls = 'dot err'; }
     else if (s.mirror.starting || s.mirror.alive){
       if (!s.mirror.ready){ cls += ' on'; text = '正在接流…'; }
       else if (s.mirror.stale_sec > s.stale_limit){ cls += ' warn'; text = '源已 ' + s.mirror.stale_sec + ' 秒无新画面'; }
       else { cls += ' on'; text = '直播中'; }
-    } else { text = '播放结束'; }
-    if (retries > 10 && attached === -1){ cls = 'chip err'; text = '播放器出错'; msg = lastFatal; }
-  }
+    } else { text = '播放结束'; dotCls = 'dot off'; }
+    if (retries > 10 && attached === -1){ cls = 'chip err'; text = '播放器出错'; msg = lastFatal; dotCls = 'dot err'; }
+  } else { dotCls = 'dot off'; }
   chip.className = cls; chip.textContent = text;
+  $('pLive').textContent = text;
+  $('liveDot').className = dotCls;
   note.textContent = msg; note.style.display = msg ? '' : 'none';
-  const mode = $('modeChip');
-  mode.textContent = s.mode;
+  const mode = $('modeChip'); mode.textContent = s.mode;
   mode.style.display = s.mode && s.mode !== '直接转封装' ? '' : 'none';
+  // 顶部横幅与设置页远端错误
   const lost = !s.colab.ok && s.colab.error;
-  $('remoteError').textContent = lost ? '远端连不上：' + s.colab.error : '';
-  $('remoteError').style.display = lost ? '' : 'none';
+  const banner = $('banner'), re = $('remoteError');
+  const msgTxt = lost ? ('远端连不上：' + s.colab.error + '（点这里去设置）') : '';
+  banner.textContent = msgTxt; banner.classList.toggle('show', !!lost);
+  re.textContent = lost ? ('远端连不上：' + s.colab.error) : ''; re.classList.toggle('show', !!lost);
   $('remote').style.borderColor = lost ? 'var(--bad)' : '';
   const pipe = [s.errors.seg && '切段失败：' + s.errors.seg,
     s.colab.ok && s.push.error && '推送失败：' + s.push.error].filter(Boolean).join('；');
@@ -848,16 +950,19 @@ async function poll(){
     if (s.mirror.ready && attached !== s.stream_id && retries <= 10) attach(s.stream_id);
     if (!s.mirror.alive && !s.mirror.ready && attached !== -1) detach();
     renderStatus(s);
-    const next = s.events || [];
-    events = next;
-    updateTimeline();
-    renderStats();
-    renderChart();
+    events = s.events || [];
+    updateTimeline(); renderStats(); renderChart();
     if (follow && events.length){
       const latest = events[events.length - 1];
       if (selectedIdx !== latest.idx) selectEvent(latest.idx);
     } else if (selectedIdx === null && events.length){
       selectEvent(events[events.length - 1].idx);
+    }
+    let lastResp = null;
+    for (let i = events.length - 1; i >= 0; i--) if (events[i].gate === 'response' && events[i].text){ lastResp = events[i]; break; }
+    if (lastResp && lastResp.idx !== lastLiveResp){
+      lastLiveResp = lastResp.idx;
+      fillReview(lastResp, $('liveClip'), $('liveEmpty'), $('liveText'), $('liveMeta'));
     }
   } catch (e) {}
 }
@@ -868,12 +973,11 @@ async function setSource(v){
   const r = await fetch('/set_source', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({source: v})});
   if (!r.ok) return toast('接流失败 ' + r.status);
-  detach(); events = []; renderedMax = -1; itemEls.clear(); selectedIdx = null; chartMax = -1;
+  detach(); events = []; renderedMax = -1; itemEls.clear(); selectedIdx = null; lastLiveResp = -1;
   $('timeline').innerHTML = '<div class="empty">正在接流…</div>';
-  $('rvClip').style.display = 'none'; $('rvClip').removeAttribute('src');
-  $('rvEmpty').style.display = 'flex'; $('rvEmpty').textContent = '选择右侧时间轴里的一条事件，这里播放它对应的那段画面';
-  $('rvText').textContent = '暂无解说'; $('rvText').classList.add('empty');
-  $('rvMeta').textContent = ''; renderStats(); renderChart();
+  fillReview(null, $('liveClip'), $('liveEmpty'), $('liveText'), $('liveMeta'));
+  fillReview(null, $('evClip'), $('evEmpty'), $('evText'), $('evMeta'));
+  renderStats(); renderChart();
   toast(v === 'screen' ? '开始屏幕分享' : '正在接流');
 }
 async function setRemote(){
@@ -915,6 +1019,7 @@ async function resetCfg(){
     body: JSON.stringify(DEFAULTS)});
   loadCfg(); toast('已恢复默认');
 }
+try { const t = localStorage.getItem('mageTab'); if (t) showTab(t); } catch (e) {}
 setInterval(poll, 2000); poll(); loadCfg();
 </script></body></html>
 '''
@@ -1122,6 +1227,7 @@ def main():
     os.makedirs(LOG_DIR, exist_ok=True)
     os.makedirs(THUMB_DIR, exist_ok=True)
     load_mapping()
+    prune_old_segments()
     kill_stray_ffmpeg()
     clear_dir(HLS_DIR)
     clear_dir(SEG_DIR, 'seg_*.mp4')
